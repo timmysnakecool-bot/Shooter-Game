@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Simple HTML Shooter</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    :root {
+      --bg: #071028;
+      --panel: rgba(255,255,255,0.06);
+      --accent: #40c4ff;
+      --danger: #ff5c7a;
+      --text: #e6f3ff;
+      --muted: #9bb7d6;
+    }
+    html,body { height:100%; margin:0; font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; background:var(--bg); color:var(--text); }
+    .wrap { min-height:100%; display:flex; align-items:center; justify-content:center; gap:20px; padding:24px; box-sizing:border-box; }
+    .game-card { width:760px; max-width:96vw; background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent); border-radius:14px; padding:14px; box-shadow:0 8px 30px rgba(0,0,0,0.6); border:1px solid var(--panel); display:grid; grid-template-columns: 1fr 260px; gap:12px; align-items:start; }
+    canvas { width:100%; height:480px; background: linear-gradient(180deg,#031226 0%, rgba(3,18,38,0.6) 100%); display:block; border-radius:8px; box-shadow: inset 0 -30px 60px rgba(0,0,0,0.6); }
+    .sidebar { padding:12px; display:flex; flex-direction:column; gap:10px; }
+    .panel { background:var(--panel); padding:10px; border-radius:8px; font-size:14px; color:var(--muted); }
+    .panel h3 { margin:0 0 8px 0; color:var(--text); font-size:14px; }
+    .controls { display:flex; gap:6px; flex-wrap:wrap; }
+    button { background:transparent; border:1px solid rgba(255,255,255,0.08); color:var(--text); padding:8px 10px; border-radius:8px; cursor:pointer; }
+    button.primary { background:var(--accent); color:#012235; border:0; }
+    .center { display:flex; align-items:center; justify-content:center; }
+    .small { font-size:12px; color:var(--muted); }
+    .footer { font-size:12px; color:var(--muted); margin-top:auto; }
+    @media (max-width:720px) {
+      .game-card { grid-template-columns: 1fr; }
+      canvas { height:360px; }
+    }
+    /* simple HUD overlay */
+    .hud {
+      position: absolute;
+      left: 18px;
+      top: 18px;
+      color: var(--text);
+      font-weight:600;
+      text-shadow: 0 2px 6px rgba(0,0,0,0.7);
+    }
+    /* game-over overlay drawn in canvas, but create accessible text too */
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="game-card" role="application" aria-label="Simple shooter game">
+      <div style="position:relative;">
+        <canvas id="game" width="1000" height="600" tabindex="0" aria-label="Game canvas"></canvas>
+        <div class="hud" id="hud">Score: 0&nbsp;&nbsp;Lives: 3</div>
+      </div>
+
+      <div class="sidebar" aria-hidden="false">
+        <div class="panel">
+          <h3>How to play</h3>
+          <div class="small">
+            Move: ← / → or A / D<br>
+            Shoot: Space or Click / Tap<br>
+            Pause: P<br>
+            Restart after game over: R
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Stats</h3>
+          <div id="stats" class="small">
+            Enemies destroyed: 0<br>
+            Shots fired: 0<br>
+            Accuracy: 0%
+          </div>
+        </div>
+
+        <div class="panel center">
+          <button id="startBtn" class="primary">Start / Resume</button>
+          <button id="pauseBtn">Pause</button>
+        </div>
+
+        <div class="panel">
+          <h3>Tips</h3>
+          <div class="small">
+            Keep moving. Enemies speed up with your score. Aim for accuracy to keep lives.
+          </div>
+        </div>
+
+        <div class="footer small">Made with &lt;canvas&gt; — No libraries.</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+/*
+  Simple HTML Shooter
+  - Player at bottom moves horizontally and shoots upwards
+  - Enemies spawn at top and move down
+  - Collisions and score
+  - Tiny WebAudio for feedback (no external files)
+*/
+
+// --- Setup canvas & context
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const hudEl = document.getElementById('hud');
+const statsEl = document.getElementById('stats');
+canvas.focus();
+
+// Resolution scaling for crispness
+function resizeCanvasToDisplaySize() {
+  const ratio = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  canvas.width = Math.floor(w * ratio);
+  canvas.height = Math.floor(h * ratio);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+}
+resizeCanvasToDisplaySize();
+window.addEventListener('resize', resizeCanvasToDisplaySize);
+
+// --- Game state
+let running = false;
+let paused = false;
+let lastTime = 0;
+let spawnTimer = 0;
+let spawnInterval = 1200; // ms
+let score = 0;
+let shotsFired = 0;
+let enemiesDestroyed = 0;
+let playerLives = 3;
+let level = 1;
+
+// --- Entities
+const player = {
+  x: 0, y: 0, w: 48, h: 18, speed: 380, color: '#7ff1ff', cooldown: 250, lastShot: 0
+};
+let bullets = []; // {x,y,vx,vy,r}
+let enemies = []; // {x,y,w,h,vy,health}
+let particles = []; // small hit particles
+
+// --- Input
+const input = { left: false, right: false, shoot: false };
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.left = true;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.right = true;
+  if (e.key === ' ' || e.code === 'Space') input.shoot = true;
+  if (e.key === 'p' || e.key === 'P') togglePause();
+  if (e.key === 'r' || e.key === 'R') restart();
+});
+document.addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.left = false;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.right = false;
+  if (e.key === ' ' || e.code === 'Space') input.shoot = false;
+});
+
+// mouse click to shoot and focus canvas
+canvas.addEventListener('mousedown', e => {
+  input.shoot = true;
+  canvas.focus();
+});
+document.addEventListener('mouseup', e => input.shoot = false);
+
+// touch: left half move left, right half move right, tap near bottom to shoot
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const t = e.touches[0];
+  const rect = canvas.getBoundingClientRect();
+  const x = (t.clientX - rect.left) / (rect.width) * canvas.clientWidth / (window.devicePixelRatio || 1);
+  if (t.clientY > rect.top + rect.height*0.6) {
+    // bottom area = shoot
+    input.shoot = true;
+  } else {
+    if (x < canvas.width/2) { input.left = true; } else { input.right = true; }
+  }
+});
+canvas.addEventListener('touchend', e => {
+  input.left = input.right = input.shoot = false;
+});
+
+// --- Audio: small beeps via WebAudio
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+let audioCtx;
+function playBeep(freq=800, time=0.03, type='sine', gain=0.12) {
+  if (!audioCtx) audioCtx = new AudioCtx();
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+  g.gain.value = gain;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start();
+  g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + time);
+  o.stop(audioCtx.currentTime + time + 0.02);
+}
+
+// --- Utility
+function rand(min, max) { return Math.random() * (max - min) + min; }
+function now() { return performance.now(); }
+
+// --- Game logic
+function spawnEnemy() {
+  const w = rand(28, 60);
+  const h = rand(16, 28);
+  const x = rand(12, canvas.clientWidth - w - 12);
+  // enemy speed scales with level/score
+  const base = 40 + Math.sqrt(score) * 6;
+  const vy = rand(base, base + 60);
+  const hp = Math.ceil(1 + (level - 1) * 0.6 + Math.random()*1.5);
+  enemies.push({ x, y: -h-10, w, h, vy, hp, color: `hsl(${rand(160,220)},70%,60%)` });
+}
+
+// collision
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+// spawn initial state
+function initGame() {
+  bullets = [];
+  enemies = [];
+  particles = [];
+  score = 0;
+  shotsFired = 0;
+  enemiesDestroyed = 0;
+  playerLives = 3;
+  level = 1;
+  spawnInterval = 1200;
+  running = true;
+  paused = false;
+  player.x = canvas.clientWidth/2 - player.w/2;
+  player.y = canvas.clientHeight - player.h - 22;
+  lastTime = now();
+  spawnTimer = 0;
+  requestAnimationFrame(loop);
+}
+
+// pause/resume
+function togglePause() {
+  if (!running) return;
+  paused = !paused;
+  document.getElementById('pauseBtn').textContent = paused ? 'Resume' : 'Pause';
+  if (!paused) {
+    lastTime = now();
+    requestAnimationFrame(loop);
+  }
+}
+
+// restart
+function restart() {
+  initGame();
+}
+
+// start button
+document.getElementById('startBtn').addEventListener('click', () => {
+  if (!running) initGame();
+  paused = false;
+  document.getElementById('pauseBtn').textContent = 'Pause';
+  lastTime = now();
+  requestAnimationFrame(loop);
+});
+document.getElementById('pauseBtn').addEventListener('click', togglePause);
+
+// --- update & draw
+function update(dt) {
+  // handle input movement
+  let moveDir = 0;
+  if (input.left) moveDir -= 1;
+  if (input.right) moveDir += 1;
+  player.x += moveDir * player.speed * dt;
+  // clamp
+  player.x = Math.max(6, Math.min(canvas.clientWidth - player.w - 6, player.x));
+
+  // shooting
+  if (input.shoot && now() - player.lastShot > player.cooldown) {
+    shoot(player.x + player.w/2, player.y);
+    player.lastShot = now();
+  }
+
+  // update bullets
+  for (let i = bullets.length-1; i >= 0; i--) {
+    const b = bullets[i];
+    b.y += b.vy * dt;
+    if (b.y + b.r < -10) bullets.splice(i,1);
+  }
+
+  // update enemies
+  for (let i = enemies.length-1; i >= 0; i--) {
+    const e = enemies[i];
+    e.y += e.vy * dt;
+    // off bottom => player hit
+    if (e.y > canvas.clientHeight + 30) {
+      enemies.splice(i,1);
+      playerLives--;
+      playBeep(120, 0.18, 'sawtooth', 0.18);
+      if (playerLives <= 0) {
+        running = false;
+      }
+    }
+  }
+
+  // collisions: bullets -> enemies
+  for (let i = enemies.length-1; i >= 0; i--) {
+    const e = enemies[i];
+    for (let j = bullets.length-1; j >= 0; j--) {
+      const b = bullets[j];
+      // treat bullet as circle collision vs rect
+      if (b.x > e.x - b.r && b.x < e.x + e.w + b.r && b.y > e.y - b.r && b.y < e.y + e.h + b.r) {
+        // approximate more accurate collision
+        const cx = Math.max(e.x, Math.min(b.x, e.x + e.w));
+        const cy = Math.max(e.y, Math.min(b.y, e.y + e.h));
+        const dx = b.x - cx, dy = b.y - cy;
+        if (dx*dx + dy*dy <= b.r*b.r) {
+          // hit
+          bullets.splice(j,1);
+          e.hp--;
+          createParticles(b.x, b.y, Math.min(8, 4 + Math.floor(Math.random()*6)));
+          playBeep(1000 + Math.random()*400, 0.04, 'triangle', 0.06);
+          if (e.hp <= 0) {
+            // destroyed
+            enemies.splice(i,1);
+            score += 10;
+            enemiesDestroyed++;
+            playBeep(220 + Math.random()*120, 0.08, 'sine', 0.16);
+            // level up logic
+            if (score % 100 === 0) {
+              level++;
+              spawnInterval = Math.max(450, spawnInterval - 110);
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // update particles
+  for (let i = particles.length-1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+    p.vy += 120 * dt;
+    if (p.life <= 0) particles.splice(i,1);
+  }
+
+  // spawn timer
+  spawnTimer += dt * 1000;
+  if (spawnTimer > spawnInterval) {
+    spawnTimer = 0;
+    // spawn 1-2 enemies
+    const n = (Math.random() < 0.25) ? 2 : 1;
+    for (let i=0;i<n;i++) spawnEnemy();
+  }
+
+  // difficulty tweak: slightly increase enemy speed over time
+  enemies.forEach(e => e.vy *= 1 + Math.min(0.0009 * dt * 1000, 0.002));
+
+  // update hud info
+  const acc = shotsFired === 0 ? 0 : Math.round((enemiesDestroyed / shotsFired) * 100);
+  hudEl.innerHTML = `Score: ${score}&nbsp;&nbsp;Lives: ${playerLives}`;
+  statsEl.innerHTML = `Enemies destroyed: ${enemiesDestroyed}<br>Shots fired: ${shotsFired}<br>Accuracy: ${acc}%`;
+}
+
+function shoot(x,y) {
+  // upward bullet
+  bullets.push({ x: x, y: y - 6, r: 5, vy: -520 });
+  shotsFired++;
+  playBeep(1200, 0.03, 'square', 0.06);
+}
+
+function createParticles(x,y,count) {
+  for (let i=0;i<count;i++){
+    particles.push({
+      x, y,
+      vx: rand(-160,160),
+      vy: rand(-240,-60),
+      life: rand(0.2,0.7),
+      size: rand(1.5,3.6)
+    });
+  }
+}
+
+// drawing
+function draw() {
+  // bg
+  ctx.clearRect(0,0,canvas.clientWidth,canvas.clientHeight);
+
+  // stars background
+  drawStars();
+
+  // draw player
+  drawPlayer();
+
+  // bullets
+  ctx.save();
+  bullets.forEach(b => {
+    ctx.beginPath();
+    ctx.fillStyle = '#fff';
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI*2);
+    ctx.fill();
+  });
+  ctx.restore();
+
+  // enemies
+  enemies.forEach(e => {
+    // body
+    ctx.fillStyle = e.color;
+    roundRect(ctx, e.x, e.y, e.w, e.h, 6);
+    ctx.fill();
+    // health bar
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(e.x, e.y - 6, e.w, 4);
+    ctx.fillStyle = '#baffff';
+    const w = Math.max(0, (e.hp / (1 + Math.floor(level*0.5))) * e.w);
+    ctx.fillRect(e.x, e.y - 6, w, 4);
+  });
+
+  // particles
+  particles.forEach(p => {
+    ctx.globalAlpha = Math.max(0, p.life / 0.7);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y, p.size, p.size*0.7, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  });
+
+  // HUD: score handled via DOM, but we draw messages
+  if (!running) {
+    // game over overlay
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight);
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 36px system-ui, Arial';
+    ctx.fillText('GAME OVER', canvas.clientWidth/2, canvas.clientHeight/2 - 20);
+    ctx.font = '18px system-ui, Arial';
+    ctx.fillStyle = '#bcdff9';
+    ctx.fillText(`Score: ${score} — Press R to restart`, canvas.clientWidth/2, canvas.clientHeight/2 + 18);
+    ctx.restore();
+  } else if (paused) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(2,8,18,0.5)';
+    ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight);
+    ctx.fillStyle = '#dbeffd';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 28px system-ui, Arial';
+    ctx.fillText('PAUSED', canvas.clientWidth/2, canvas.clientHeight/2);
+    ctx.restore();
+  }
+}
+
+// helper: round rect
+function roundRect(ctx,x,y,w,h,r){
+  if (w < 2*r) r = w/2;
+  if (h < 2*r) r = h/2;
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y, x+w,y+h, r);
+  ctx.arcTo(x+w,y+h, x,y+h, r);
+  ctx.arcTo(x,y+h, x,y, r);
+  ctx.arcTo(x,y, x+w,y, r);
+  ctx.closePath();
+}
+
+// draw player as small ship
+function drawPlayer(){
+  const px = player.x, py = player.y, pw = player.w, ph = player.h;
+  // glow
+  ctx.save();
+  ctx.shadowBlur = 18;
+  ctx.shadowColor = '#65e8ff';
+  ctx.fillStyle = '#6fe7ff';
+  ctx.beginPath();
+  ctx.moveTo(px + pw/2, py - 8);
+  ctx.lineTo(px + pw + 4, py + ph/2);
+  ctx.lineTo(px + pw/2, py + ph + 6);
+  ctx.lineTo(px - 4, py + ph/2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // cockpit
+  ctx.fillStyle = '#012433';
+  roundRect(ctx, px + 6, py + 2, pw - 12, ph - 4, 4);
+  ctx.fill();
+}
+
+// subtle starfield
+let starT = 0;
+const starCache = [];
+for (let i=0;i<80;i++){
+  starCache.push({x:rand(0,1000), y:rand(0,600), s:rand(0.6,1.8), tw: rand(0.1,0.9)});
+}
+function drawStars() {
+  starT += 0.002;
+  for (let i=0;i<starCache.length;i++){
+    const s = starCache[i];
+    const yy = (s.y + (starT * (10 + s.s*40))) % canvas.clientHeight;
+    ctx.beginPath();
+    ctx.globalAlpha = 0.6 * Math.abs(Math.sin((s.tw + performance.now()/800) % Math.PI));
+    ctx.fillStyle = '#d9f6ff';
+    ctx.ellipse(s.x, yy, s.s, s.s, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// main loop
+function loop(t) {
+  if (!running) { draw(); return; }
+  if (paused) { draw(); return; }
+  const cur = now();
+  const dt = Math.min(0.05, (cur - lastTime) / 1000);
+  lastTime = cur;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// start paused initially
+draw();
+
+// expose restart on load
+window.restartGame = restart;
+</script>
+</body>
+</html>
